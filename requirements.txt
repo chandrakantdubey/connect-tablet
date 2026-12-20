@@ -1,0 +1,3 @@
+# Runtime dependencies come from the distribution packages:
+#   Fedora: python3-dbus python3-gobject bluez
+#   Debian: python3-dbus python3-gi bluez

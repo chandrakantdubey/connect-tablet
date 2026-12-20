@@ -1,0 +1,12 @@
+connect-tablet
+==============
+
+This project includes Bluetooth HID-over-GATT code derived from
+bt-keyboard-adapter by GwynTel:
+
+  https://github.com/gwyntel/bt-keyboard-adapter
+
+That original work is used under the MIT License. See LICENSE.
+
+Laptop/tablet exclusive switching, input-mode selection, packaging,
+install scripts, and runtime hardening were added for connect-tablet.

@@ -1,0 +1,13 @@
+[Unit]
+Description=Share this Linux keyboard with a tablet over Bluetooth HID
+After=bluetooth.service
+Wants=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -m connect_tablet --mode keyboard --alias connect-tablet
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
