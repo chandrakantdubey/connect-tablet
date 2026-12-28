@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system Bluetooth/GLib dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-dbus python3-gi
+      - name: Run unit tests
+        run: PYTHONPATH=src /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Check CLI help
+        run: PYTHONPATH=src /usr/bin/python3 -m connect_tablet --help

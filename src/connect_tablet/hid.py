@@ -5,15 +5,14 @@ Laptop/tablet switching, device modes, and runtime hardening are part of
 connect-tablet.
 """
 
+import glob
+import os
+import signal
+
 import dbus
 import dbus.exceptions
 import dbus.mainloop.glib
 import dbus.service
-import os
-import signal
-import sys
-import time
-
 from gi.repository import GLib
 
 from .capture import InputSwitcher
@@ -28,8 +27,6 @@ dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
 # ---------------------------------------------------------------------------
 # Bluetooth / GATT constants
 # ---------------------------------------------------------------------------
-BLE_UUID_GAP = "00001800-0000-1000-8000-00805f9b34fb"
-BLE_UUID_GATT = "00001801-0000-1000-8000-00805f9b34fb"
 BLE_UUID_HID = "00001812-0000-1000-8000-00805f9b34fb"
 BLE_UUID_CHR_HID_REPORT_MAP = "00002a4b-0000-1000-8000-00805f9b34fb"
 BLE_UUID_CHR_HID_INFO = "00002a4a-0000-1000-8000-00805f9b34fb"
@@ -37,18 +34,23 @@ BLE_UUID_CHR_HID_CONTROL_POINT = "00002a4c-0000-1000-8000-00805f9b34fb"
 BLE_UUID_CHR_HID_REPORT = "00002a4d-0000-1000-8000-00805f9b34fb"
 BLE_UUID_CHR_PROTOCOL_MODE = "00002a4e-0000-1000-8000-00805f9b34fb"
 BLE_UUID_CHR_PNP_ID = "00002a50-0000-1000-8000-00805f9b34fb"
-BLE_UUID_APPEARANCE = "00002a01-0000-1000-8000-00805f9b34fb"
-BLE_UUID_DEVICE_NAME = "00002a00-0000-1000-8000-00805f9b34fb"
 BLE_UUID_DIS = "0000180a-0000-1000-8000-00805f9b34fb"
 BLE_UUID_MANUFACTURER_NAME = "00002a29-0000-1000-8000-00805f9b34fb"
 BLE_UUID_MODEL_NUMBER = "00002a24-0000-1000-8000-00805f9b34fb"
 BLE_UUID_BATTERY = "0000180f-0000-1000-8000-00805f9b34fb"
 BLE_UUID_BATTERY_LEVEL = "00002a19-0000-1000-8000-00805f9b34fb"
 
+BLE_UUID_DESC_REPORT_REFERENCE = "00002908-0000-1000-8000-00805f9b34fb"
+
 SERVICE_APP_PATH = "/com/connecttablet/hid"
 SERVICE_PATH = "/com/connecttablet/hid/service"
 ADV_PATH = "/com/connecttablet/hid/advertisement"
 AGENT_PATH = "/com/connecttablet/hid/agent"
+
+# Report Reference descriptor report types (HOGP 1.0 Section 3.3.3.1)
+REPORT_TYPE_INPUT = 1
+REPORT_TYPE_OUTPUT = 2
+REPORT_TYPE_FEATURE = 3
 
 # Composite HID-over-GATT report map: keyboard (Report ID 1) + mouse (Report ID 2).
 # Android binds only the first HID service, so both collections live in one map.
@@ -128,10 +130,10 @@ REPORT_MAP = bytes(
     ]
 )
 
-# HID Information value: bcdHID=1.11, country=0, flags: normally connectable
-HID_INFO = bytes([0x11, 0x01, 0x00, 0x01])
+# HID Information value: bcdHID=1.11, country=0, flags: RemoteWake (0x01) | NormallyConnectable (0x02)
+HID_INFO = bytes([0x11, 0x01, 0x00, 0x03])
 
-# PnP information, compatible with a generic USB keyboard
+# PnP information: Vendor ID Source=Bluetooth SIG (0x01), generic IDs
 PNP_ID = bytes([0x01, 0x05, 0xAC, 0x01, 0x34, 0x12, 0x00, 0x01])
 
 # Appearance for HID keyboard = 961 (0x03C1)
@@ -139,7 +141,7 @@ APPEARANCE_KEYBOARD = 0x03C1
 
 
 # ---------------------------------------------------------------------------
-# D-Bus exception helper for GATT characteristic permission errors
+# D-Bus exception helpers
 # ---------------------------------------------------------------------------
 class InvalidArgsException(dbus.exceptions.DBusException):
     _dbus_error_name = "org.freedesktop.DBus.Error.InvalidArgs"
@@ -149,14 +151,12 @@ class NotSupportedException(dbus.exceptions.DBusException):
     _dbus_error_name = "org.bluez.Error.NotSupported"
 
 
-class FailedException(dbus.exceptions.DBusException):
-    _dbus_error_name = "org.bluez.Error.Failed"
+def _to_dbus_bytes(data):
+    return dbus.Array([dbus.Byte(b) for b in data], signature="y")
 
 
 # ---------------------------------------------------------------------------
-# GATT Service, Characteristics
-# ---------------------------------------------------------------------------
-# Low-level D-Bus objects
+# Low-level D-Bus GATT objects
 # ---------------------------------------------------------------------------
 class Application(dbus.service.Object):
     def __init__(self, bus):
@@ -177,11 +177,9 @@ class Application(dbus.service.Object):
         response = {}
         for service in self.services:
             response[service.get_path()] = service.get_properties()
-            chrs = service.get_characteristics()
-            for ch in chrs:
+            for ch in service.get_characteristics():
                 response[ch.get_path()] = ch.get_properties()
-                descs = ch.get_descriptors()
-                for desc in descs:
+                for desc in ch.get_descriptors():
                     response[desc.get_path()] = desc.get_properties()
         return response
 
@@ -229,6 +227,7 @@ class Characteristic(dbus.service.Object):
         self.descriptors = []
         self.notifying = False
         self._value = dbus.Array([], signature="y")
+        self._on_notify_change = None
         dbus.service.Object.__init__(self, bus, self.path)
 
     def get_properties(self):
@@ -237,6 +236,7 @@ class Characteristic(dbus.service.Object):
                 "UUID": self.uuid,
                 "Service": self.service.get_path(),
                 "Flags": self.flags,
+                "Notifying": dbus.Boolean(self.notifying),
                 "Descriptors": dbus.Array(
                     [dbus.ObjectPath(d.get_path()) for d in self.descriptors],
                     signature="o",
@@ -269,47 +269,42 @@ class Characteristic(dbus.service.Object):
         return self.ReadValueInternal(options)
 
     def ReadValueInternal(self, options):
-        raise NotSupportedException
+        raise NotSupportedException()
+
+    def _set_notifying(self, enabled):
+        changed = self.notifying != bool(enabled)
+        self.notifying = bool(enabled)
+        if changed and self._on_notify_change is not None:
+            self._on_notify_change(self, self.notifying)
 
     @dbus.service.method(
         "org.bluez.GattCharacteristic1", in_signature="", out_signature=""
     )
     def StartNotify(self):
-        self.notifying = True
+        self._set_notifying(True)
 
     @dbus.service.method(
         "org.bluez.GattCharacteristic1", in_signature="", out_signature=""
     )
     def StopNotify(self):
-        self.notifying = False
+        self._set_notifying(False)
 
     @dbus.service.signal("org.freedesktop.DBus.Properties", signature="sa{sv}as")
     def PropertiesChanged(self, interface, changed, invalidated):
         pass
 
-    def send_notification(self, data):
-        if not self.notifying:
-            return
-        value = dbus.Array([dbus.Byte(b) for b in data], signature="y")
-        self.PropertiesChanged(
-            "org.bluez.GattCharacteristic1", {"Value": value}, []
-        )
-
     def notify_update(self, data):
         """Emit PropertiesChanged so BlueZ forwards a notification to the peer."""
-        if not self.notifying:
-            return
-        # CRITICAL: BlueZ expects a Python list of dbus.Byte, NOT dbus.Array.
-        # The D-Bus type system auto-infers 'ay' from a list of bytes,
-        # but dbus.Array(signature="y") can produce variant wrapping issues
-        # in the {sv} dict that PropertiesChanged expects.
-        value = [dbus.Byte(b) for b in data]
+        value = _to_dbus_bytes(data)
         self._value = value
+        if not self.notifying:
+            return False
         self.PropertiesChanged(
             "org.bluez.GattCharacteristic1",
             {"Value": value},
             [],
         )
+        return True
 
 
 class Descriptor(dbus.service.Object):
@@ -343,23 +338,30 @@ class Descriptor(dbus.service.Object):
         "org.bluez.GattDescriptor1", in_signature="a{sv}", out_signature="ay"
     )
     def ReadValue(self, options):
-        return dbus.Array(
-            [dbus.Byte(b) for b in self.ReadValueInternal(options)], signature="y"
-        )
+        return _to_dbus_bytes(self.ReadValueInternal(options))
 
     def ReadValueInternal(self, options):
-        raise NotSupportedException
+        raise NotSupportedException()
 
 
 # ---------------------------------------------------------------------------
-# The concrete HID characteristics
+# Concrete HID characteristics (HOGP 1.0)
 # ---------------------------------------------------------------------------
 class ProtocolModeCharacteristic(Characteristic):
-    def __init__(self, bus, index, service):
-        super().__init__(bus, index, BLE_UUID_CHR_PROTOCOL_MODE, ["read", "encrypt-read", "encrypt-write"], service)
-        self.value = [dbus.Byte(1)]  # Report Protocol (default is report mode)
+    def __init__(self, bus, index, service, debug=False):
+        super().__init__(
+            bus,
+            index,
+            BLE_UUID_CHR_PROTOCOL_MODE,
+            ["read", "write-without-response", "encrypt-read", "encrypt-write"],
+            service,
+        )
+        self.debug = debug
+        self.value = [dbus.Byte(1)]  # Report Protocol (default)
 
     def ReadValueInternal(self, options):
+        if self.debug:
+            log(f"  [GATT] ProtocolMode read -> {int(self.value[0])}")
         return self.value
 
     def WriteValueInternal(self, value, options):
@@ -367,108 +369,165 @@ class ProtocolModeCharacteristic(Characteristic):
         if val not in (0, 1):
             raise InvalidArgsException()
         self.value = [dbus.Byte(val)]
+        if self.debug:
+            log(f"  [GATT] ProtocolMode write -> {val}")
 
 
 class ReportMapCharacteristic(Characteristic):
-    def __init__(self, bus, index, service):
-        super().__init__(bus, index, BLE_UUID_CHR_HID_REPORT_MAP, ["read", "encrypt-read"], service)
+    def __init__(self, bus, index, service, debug=False):
+        super().__init__(
+            bus,
+            index,
+            BLE_UUID_CHR_HID_REPORT_MAP,
+            ["read", "encrypt-read"],
+            service,
+        )
+        self.debug = debug
         self.value = [dbus.Byte(b) for b in REPORT_MAP]
 
     def ReadValueInternal(self, options):
+        if self.debug:
+            log(f"  [GATT] ReportMap read ({len(REPORT_MAP)} bytes)")
         return self.value
 
 
 class HIDInformationCharacteristic(Characteristic):
-    def __init__(self, bus, index, service):
-        super().__init__(bus, index, BLE_UUID_CHR_HID_INFO, ["read", "encrypt-read"], service)
+    def __init__(self, bus, index, service, debug=False):
+        super().__init__(
+            bus,
+            index,
+            BLE_UUID_CHR_HID_INFO,
+            ["read", "encrypt-read"],
+            service,
+        )
+        self.debug = debug
         self.value = [dbus.Byte(b) for b in HID_INFO]
 
     def ReadValueInternal(self, options):
+        if self.debug:
+            log(f"  [GATT] HIDInfo read -> {HID_INFO.hex()}")
         return self.value
 
 
 class HIDControlPointCharacteristic(Characteristic):
-    def __init__(self, bus, index, service):
-        super().__init__(bus, index, BLE_UUID_CHR_HID_CONTROL_POINT, ["write", "encrypt-write"], service)
+    """HOGP HID Control Point (0x2A4C): 0 = Suspend, 1 = Exit Suspend."""
+
+    def __init__(self, bus, index, service, debug=False):
+        super().__init__(
+            bus,
+            index,
+            BLE_UUID_CHR_HID_CONTROL_POINT,
+            ["write-without-response", "encrypt-write"],
+            service,
+        )
+        self.debug = debug
+        self.suspended = False
 
     def WriteValueInternal(self, value, options):
         val = int.from_bytes(bytes(value), "little")
-        # Only SUSPEND (0) is defined; other values are reserved
-        if val != 0:
+        if val == 0:
+            self.suspended = True
+        elif val == 1:
+            self.suspended = False
+        else:
             raise NotSupportedException()
+        if self.debug:
+            state = "suspend" if self.suspended else "exit-suspend"
+            log(f"  [GATT] HIDControlPoint write -> {val} ({state})")
 
 
 class ReportCharacteristic(Characteristic):
-    """HID input report (notify). Payload does not include the Report ID."""
+    """HID report characteristic (input notify or output write).
 
-    def __init__(self, bus, index, service, report_id, report_size, report_type="input"):
-        flags_enable_notify = ["read", "notify", "encrypt-read", "encrypt-notify"]
-        super().__init__(
-            bus, index, BLE_UUID_CHR_HID_REPORT, flags_enable_notify, service
-        )
-        self.report_id = dbus.Byte(report_id)
-        self.report_type = report_type
+    Payload does NOT include the Report ID; HOGP carries Report ID and
+    Report Type in the Report Reference descriptor (UUID 0x2908).
+    """
+
+    def __init__(
+        self,
+        bus,
+        index,
+        service,
+        report_id,
+        report_size,
+        report_type=REPORT_TYPE_INPUT,
+        label="report",
+        on_notify_change=None,
+        debug=False,
+    ):
+        if report_type == REPORT_TYPE_OUTPUT:
+            flags = ["read", "write", "write-without-response", "encrypt-read", "encrypt-write"]
+        else:
+            flags = ["read", "notify", "encrypt-read", "encrypt-notify"]
+        super().__init__(bus, index, BLE_UUID_CHR_HID_REPORT, flags, service)
+        self.report_id = int(report_id)
+        self.report_type = int(report_type)
+        self.label = label
+        self.debug = debug
         self.value = [dbus.Byte(0)] * report_size
-        self.ccd = None
-        self.report_ref = ReportReferenceDescriptor(bus, 0, self, report_id)
+        self.notify_count = 0
+        self.dropped_count = 0
+        self._warned_not_notifying = False
+        self._on_notify_change = on_notify_change
+        self.report_ref = ReportReferenceDescriptor(bus, 0, self, report_id, report_type)
 
     def ReadValueInternal(self, options):
+        if self.debug:
+            log(f"  [GATT] {self.label} read -> {bytes(self.value).hex()}")
         return self.value
 
     def WriteValueInternal(self, value, options):
-        self.value = [dbus.Byte(b) for b in bytes(value)]
+        raw = bytes(value)
+        self.value = [dbus.Byte(b) for b in raw]
+        if self.debug:
+            log(f"  [GATT] {self.label} write -> {raw.hex()}")
+
+    def _set_notifying(self, enabled):
+        super()._set_notifying(enabled)
+        if enabled:
+            self._warned_not_notifying = False
 
     def set_hid_report(self, data):
-        """Set the report value and notify peer if subscribed."""
-        self.value = [dbus.Byte(b) for b in data]
-        self.notify_update(data)
+        """Set the report value and notify peer if subscribed.
+
+        Returns True when the notification was emitted over D-Bus.
+        """
+        raw = bytes(data)
+        self.value = [dbus.Byte(b) for b in raw]
+        sent = self.notify_update(raw)
+        if sent:
+            self.notify_count += 1
+        else:
+            self.dropped_count += 1
+            if not self._warned_not_notifying or self.debug:
+                self._warned_not_notifying = True
+                log(
+                    f"  WARN: {self.label} report dropped — tablet has not "
+                    "subscribed to HID notifications yet (LE HID not active)."
+                )
+        return sent
 
 
 class ReportReferenceDescriptor(Descriptor):
-    """Report Reference descriptor (Report ID + Report Type)."""
+    """Report Reference descriptor (0x2908): [Report ID, Report Type]."""
 
-    def __init__(self, bus, index, characteristic, report_id):
+    def __init__(self, bus, index, characteristic, report_id, report_type=REPORT_TYPE_INPUT):
         super().__init__(
-            bus, index, "00002908-0000-1000-8000-00805f9b34fb", ["read", "encrypt-read"], characteristic
-        )
-        # Report Type = 1 (Input)
-        self.value = [dbus.Byte(report_id), dbus.Byte(1)]
-
-    def ReadValueInternal(self, options):
-        return self.value
-
-
-class CCCDDescriptor(Descriptor):
-    """Client Characteristic Configuration Descriptor for notifications."""
-
-    def __init__(self, bus, index, characteristic):
-        super().__init__(
-            bus, index, "00002902-0000-1000-8000-00805f9b34fb", ["read", "write"],
+            bus,
+            index,
+            BLE_UUID_DESC_REPORT_REFERENCE,
+            ["read", "encrypt-read"],
             characteristic,
         )
-        self.value = [dbus.Byte(0x00), dbus.Byte(0x00)]
-
-    def ReadValueInternal(self, options):
-        return self.value
-
-    def WriteValueInternal(self, value, options):
-        self.value = bytes(value)
-        self.characteristic.notifying = self.value[0] == 0x01
-
-
-class PNPCharacteristic(Characteristic):
-    def __init__(self, bus, index, service):
-        super().__init__(bus, index, BLE_UUID_CHR_PNP_ID, ["read", "encrypt-read"], service)
-        self.value = [dbus.Byte(b) for b in PNP_ID]
+        self.value = [dbus.Byte(report_id), dbus.Byte(report_type)]
 
     def ReadValueInternal(self, options):
         return self.value
 
 
-# --------------------------------------------------------------------------- #
-# Device Information Service (0x180A) characteristics
-# iOS requires DIS to be present for HOGP devices.
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# Device Information Service (0x180A) — HOGP requires PnP ID here
+# ---------------------------------------------------------------------------
 class ManufacturerNameCharacteristic(Characteristic):
     def __init__(self, bus, index, service):
         super().__init__(bus, index, BLE_UUID_MANUFACTURER_NAME, ["read"], service)
@@ -487,43 +546,35 @@ class ModelNumberCharacteristic(Characteristic):
         return self.value
 
 
-# --------------------------------------------------------------------------- #
-# Battery Service (0x180F) characteristics
-# Required by HOGP spec. iOS/macOS won't enumerate HID device without it.
-# Reads live battery level from /sys/class/power_supply/BAT*/capacity.
-# --------------------------------------------------------------------------- #
+class PNPCharacteristic(Characteristic):
+    def __init__(self, bus, index, service):
+        super().__init__(bus, index, BLE_UUID_CHR_PNP_ID, ["read"], service)
+        self.value = [dbus.Byte(b) for b in PNP_ID]
+
+    def ReadValueInternal(self, options):
+        return self.value
+
+
+# ---------------------------------------------------------------------------
+# Battery Service (0x180F)
+# ---------------------------------------------------------------------------
+def read_battery_level(pattern="/sys/class/power_supply/BAT*/capacity"):
+    for path in sorted(glob.glob(pattern)):
+        try:
+            with open(path) as fh:
+                level = int(fh.read().strip())
+                return max(0, min(100, level))
+        except (OSError, ValueError):
+            continue
+    return 100
+
+
 class BatteryLevelCharacteristic(Characteristic):
     def __init__(self, bus, index, service):
         super().__init__(bus, index, BLE_UUID_BATTERY_LEVEL, ["read", "notify"], service)
 
     def ReadValueInternal(self, options):
-        try:
-            with open("/sys/class/power_supply/BAT0/capacity") as f:
-                level = int(f.read().strip())
-        except (OSError, ValueError):
-            level = 100
-        return [dbus.Byte(level)]
-
-
-class AppearanceCharacteristic(Characteristic):
-    def __init__(self, bus, index, service):
-        super().__init__(bus, index, BLE_UUID_APPEARANCE, ["read"], service)
-        self.value = [
-            dbus.Byte(APPEARANCE_KEYBOARD & 0xFF),
-            dbus.Byte((APPEARANCE_KEYBOARD >> 8) & 0xFF),
-        ]
-
-    def ReadValueInternal(self, options):
-        return self.value
-
-
-class DeviceNameCharacteristic(Characteristic):
-    def __init__(self, bus, index, service, name):
-        super().__init__(bus, index, BLE_UUID_DEVICE_NAME, ["read"], service)
-        self.value = [dbus.Byte(b) for b in name.encode("utf-8")]
-
-    def ReadValueInternal(self, options):
-        return self.value
+        return [dbus.Byte(read_battery_level())]
 
 
 # ---------------------------------------------------------------------------
@@ -535,39 +586,28 @@ class Advertisement(dbus.service.Object):
         self.bus = bus
         self.ad_type = advertising_type
         self.service_uuids = [BLE_UUID_HID]
-        self.manufacturer_data = None
-        self.solicit_uuids = None
-        self.service_data = None
         self.include_tx_power = dbus.Boolean(True)
         self.discoverable = dbus.Boolean(True)
         self.local_name = alias
         dbus.service.Object.__init__(self, bus, self.path)
 
     def get_properties(self):
-        properties = dict()
-        properties["Type"] = self.ad_type
-        properties["ServiceUUIDs"] = dbus.Array(self.service_uuids, signature="s")
-        properties["LocalName"] = self.local_name
-        properties["Appearance"] = dbus.UInt16(APPEARANCE_KEYBOARD)
-        properties["IncludeTxPower"] = self.include_tx_power
+        properties = {
+            "Type": self.ad_type,
+            "ServiceUUIDs": dbus.Array(self.service_uuids, signature="s"),
+            "LocalName": self.local_name,
+            "Appearance": dbus.UInt16(APPEARANCE_KEYBOARD),
+            "IncludeTxPower": self.include_tx_power,
+        }
         if self.discoverable:
-            properties["Discoverable"] = True
+            properties["Discoverable"] = dbus.Boolean(True)
         return {"org.bluez.LEAdvertisement1": properties}
 
     def get_path(self):
         return dbus.ObjectPath(self.path)
 
-    # BlueZ reads this object's advertisement properties (Type, ServiceUUIDs,
-    # LocalName, Appearance, ...) via a GDBus proxy that calls standard
-    # org.freedesktop.DBus.Properties.GetAll on this path at registration
-    # time (src/advertising.c: advertisement_proxy_added -> parse_advertisement
-    # -> g_dbus_proxy_get_property, backed by GDBusClient's own GetAll call).
-    # Without this method, that GetAll has nothing to answer, BlueZ's proxy
-    # cache stays empty, and RegisterAdvertisement + LE Set Extended
-    # Advertising Enable both report Success while broadcasting zero bytes
-    # of actual advertising data (confirmed via btmon: "Advertising data
-    # length: 0") — the device is "advertising" but invisible/unidentifiable
-    # to anything scanning for it.
+    # BlueZ calls org.freedesktop.DBus.Properties.GetAll when registering the
+    # advertisement. Without it, BlueZ broadcasts zero bytes of adv data.
     @dbus.service.method(
         "org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}"
     )
@@ -576,75 +616,164 @@ class Advertisement(dbus.service.Object):
             raise InvalidArgsException()
         return self.get_properties()["org.bluez.LEAdvertisement1"]
 
-    # Required by the LEAdvertisement1 interface — BlueZ calls this when the
-    # advertisement is unregistered/released. Missing it doesn't cause the
-    # zero-length bug above, but its absence is a separate real gap in the
-    # interface contract.
+    @dbus.service.method(
+        "org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v"
+    )
+    def Get(self, interface, prop):
+        props = self.GetAll(interface)
+        if prop not in props:
+            raise InvalidArgsException()
+        return props[prop]
+
     @dbus.service.method(
         "org.bluez.LEAdvertisement1", in_signature="", out_signature=""
     )
     def Release(self):
-        print("Advertisement released")
+        log("  Advertisement released.")
 
 
 # ---------------------------------------------------------------------------
-# Pairing agent (NoInputNoOutput — just works pairing)
+# Pairing agent (NoInputNoOutput — Just Works pairing)
 # ---------------------------------------------------------------------------
 class Agent(dbus.service.Object):
-    @dbus.service.method(
-        "org.bluez.Agent1", in_signature="", out_signature=""
-    )
+    @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
     def Release(self):
-        print("Agent.Release")
+        log("  Agent released.")
 
-    @dbus.service.method(
-        "org.bluez.Agent1", in_signature="os", out_signature=""
-    )
+    @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
     def AuthorizeService(self, device, uuid):
-        print(f"Agent.AuthorizeService({device}, {uuid})")
-        return
+        log(f"  Agent.AuthorizeService({device}, {uuid})")
 
     @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="s")
     def RequestPinCode(self, device):
-        print(f"Agent.RequestPinCode({device})")
+        log(f"  Agent.RequestPinCode({device})")
         return "0000"
 
     @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="u")
     def RequestPasskey(self, device):
-        # Generate a random 6-digit passkey that the user will see and
-        # confirm on the phone. DisplayOnly capability means we can show
-        # a passkey but cannot accept input.
         import random
+
         passkey = random.randint(0, 999999)
-        print(f"Agent.RequestPasskey({device}) → {passkey:06d}")
-        print(f"  >>> If prompted on phone, enter: {passkey:06d}")
+        log(f"  Agent.RequestPasskey({device}) -> {passkey:06d}")
         return dbus.UInt32(passkey)
 
     @dbus.service.method("org.bluez.Agent1", in_signature="ouq", out_signature="")
     def DisplayPasskey(self, device, passkey, entered):
-        print(f"Agent.DisplayPasskey({device}, {passkey:06d}, entered={entered})")
+        log(f"  Agent.DisplayPasskey({device}, {passkey:06d}, entered={entered})")
 
     @dbus.service.method("org.bluez.Agent1", in_signature="ou", out_signature="")
     def RequestConfirmation(self, device, passkey):
-        print(f"Agent.RequestConfirmation({device}, {passkey:06d})")
-        print(f"  >>> Confirm this matches your phone: {passkey:06d}")
-        return
+        log(f"  Agent.RequestConfirmation({device}, {passkey:06d})")
 
     @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="")
     def RequestAuthorization(self, device):
-        print(f"Agent.RequestAuthorization({device})")
-        return
+        log(f"  Agent.RequestAuthorization({device})")
 
     @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
     def Cancel(self):
-        print("Agent.Cancel")
+        log("  Agent.Cancel")
 
 
 def _notify(title, body):
     try:
-        os.spawnlp(os.P_NOWAIT, "notify-send", "notify-send", "-a", "connect-tablet", title, body)
+        os.spawnlp(
+            os.P_NOWAIT, "notify-send", "notify-send", "-a", "connect-tablet", title, body
+        )
     except Exception:
         pass
+
+
+def build_gatt_application(bus, on_notify_change=None, debug=False):
+    """Build the HOGP GATT application (HID + DIS + Battery services)."""
+    app = Application(bus)
+
+    # Device Information Service (0x180A) with PnP ID per HOGP 1.0
+    dis_svc = Service(bus, 1, BLE_UUID_DIS, True)
+    dis_svc.add_characteristic(ManufacturerNameCharacteristic(bus, 0, dis_svc))
+    dis_svc.add_characteristic(ModelNumberCharacteristic(bus, 1, dis_svc))
+    dis_svc.add_characteristic(PNPCharacteristic(bus, 2, dis_svc))
+    app.add_service(dis_svc)
+
+    # HID Service (0x1812)
+    hid_svc = Service(bus, 2, BLE_UUID_HID, True)
+    hid_info = HIDInformationCharacteristic(bus, 0, hid_svc, debug=debug)
+    report_map = ReportMapCharacteristic(bus, 1, hid_svc, debug=debug)
+    protocol_mode = ProtocolModeCharacteristic(bus, 2, hid_svc, debug=debug)
+    keyboard_report = ReportCharacteristic(
+        bus,
+        3,
+        hid_svc,
+        REPORT_ID_KEYBOARD,
+        8,
+        report_type=REPORT_TYPE_INPUT,
+        label="keyboard input",
+        on_notify_change=on_notify_change,
+        debug=debug,
+    )
+    keyboard_led_report = ReportCharacteristic(
+        bus,
+        4,
+        hid_svc,
+        REPORT_ID_KEYBOARD,
+        1,
+        report_type=REPORT_TYPE_OUTPUT,
+        label="keyboard LED output",
+        debug=debug,
+    )
+    mouse_report = ReportCharacteristic(
+        bus,
+        5,
+        hid_svc,
+        REPORT_ID_MOUSE,
+        4,
+        report_type=REPORT_TYPE_INPUT,
+        label="mouse input",
+        on_notify_change=on_notify_change,
+        debug=debug,
+    )
+    hid_control_point = HIDControlPointCharacteristic(bus, 6, hid_svc, debug=debug)
+
+    hid_svc.add_characteristic(hid_info)
+    hid_svc.add_characteristic(report_map)
+    hid_svc.add_characteristic(protocol_mode)
+    hid_svc.add_characteristic(keyboard_report)
+    hid_svc.add_characteristic(keyboard_led_report)
+    hid_svc.add_characteristic(mouse_report)
+    hid_svc.add_characteristic(hid_control_point)
+
+    keyboard_report.add_descriptor(keyboard_report.report_ref)
+    keyboard_led_report.add_descriptor(keyboard_led_report.report_ref)
+    mouse_report.add_descriptor(mouse_report.report_ref)
+    app.add_service(hid_svc)
+
+    # Battery Service (0x180F)
+    bat_svc = Service(bus, 3, BLE_UUID_BATTERY, True)
+    bat_svc.add_characteristic(BatteryLevelCharacteristic(bus, 0, bat_svc))
+    app.add_service(bat_svc)
+
+    return app, keyboard_report, mouse_report, keyboard_led_report
+
+
+def _log_existing_devices(bus):
+    try:
+        om = dbus.Interface(
+            bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager"
+        )
+        objects = om.GetManagedObjects()
+    except dbus.exceptions.DBusException:
+        return
+    for path, ifaces in sorted(objects.items()):
+        dev = ifaces.get("org.bluez.Device1")
+        if not dev:
+            continue
+        if bool(dev.get("Connected", False)):
+            name = str(dev.get("Alias") or dev.get("Name") or path)
+            log(f"  Already connected device: {name} ({path})")
+            log(
+                "  NOTE: If this is your tablet and HID notifications do not start, "
+                "it may only be connected over BR/EDR (audio/AVRCP). "
+                "Forget it on the tablet and pair again as a BLE keyboard."
+            )
 
 
 def run_adapter(
@@ -656,6 +785,7 @@ def run_adapter(
     mode_help,
     start_tablet=False,
     debug=False,
+    allow_unsubscribed=False,
 ):
     try:
         lock = InstanceLock().acquire()
@@ -668,20 +798,25 @@ def run_adapter(
     keyboard = None
     adv_manager = None
     gatt_manager = None
+    agent_manager = None
+    agent_registered = False
     adv = None
     app = None
+    prev_alias = None
+    exit_code = 0
 
     try:
         adapter_obj = bus.get_object("org.bluez", "/org/bluez/hci0")
         props = dbus.Interface(adapter_obj, "org.freedesktop.DBus.Properties")
         adapter_addr = str(props.Get("org.bluez.Adapter1", "Address"))
+        prev_alias = str(props.Get("org.bluez.Adapter1", "Alias"))
     except dbus.exceptions.DBusException as exc:
         log(f"FATAL: cannot reach Bluetooth adapter /org/bluez/hci0: {exc}")
         lock.release()
         return 1
 
     section("connect-tablet starting")
-    log(f"  Adapter: {adapter_addr}")
+    log(f"  Adapter: {adapter_addr} (previous alias: {prev_alias})")
     log(f"  Mode: {mode}")
     log(f"  {mode_help}")
     log(f"  Keyboard: {keyboard_path}")
@@ -689,7 +824,7 @@ def run_adapter(
     log(f"  Touchpad: {touchpad_path or '(none)'}")
     log(f"  Advertised as: {alias}")
     log("  Starts in LAPTOP mode. Typing stays on this computer.")
-    log("  After the tablet connects, press Ctrl+Alt+K to send input to the tablet.")
+    log("  After the tablet subscribes over BLE HID, press Ctrl+Alt+K to switch.")
 
     def prop_set(name, value):
         props.Set(
@@ -700,44 +835,28 @@ def run_adapter(
 
     try:
         prop_set("Powered", True)
+        prop_set("Alias", dbus.String(alias))
         prop_set("Discoverable", True)
         prop_set("DiscoverableTimeout", dbus.UInt32(0))
         prop_set("Pairable", True)
     except dbus.exceptions.DBusException as exc:
-        log(f"WARN: could not power/enable adapter: {exc}")
+        log(f"WARN: could not configure adapter properties: {exc}")
 
-    app = Application(bus)
+    def on_notify_change(char, enabled):
+        state = "SUBSCRIBED" if enabled else "UNSUBSCRIBED"
+        log(f"  BLE HID {char.label} notifications {state}")
+        if char.report_id == REPORT_ID_KEYBOARD:
+            if enabled:
+                _notify(
+                    "Tablet HID ready",
+                    "Keyboard notifications active. Press Ctrl+Alt+K to type on the tablet.",
+                )
+            elif keyboard is not None:
+                keyboard.on_disconnect()
 
-    hid_svc = Service(bus, 2, BLE_UUID_HID, True)
-    hid_info = HIDInformationCharacteristic(bus, 0, hid_svc)
-    report_map = ReportMapCharacteristic(bus, 1, hid_svc)
-    protocol_mode = ProtocolModeCharacteristic(bus, 2, hid_svc)
-    report = ReportCharacteristic(bus, 3, hid_svc, REPORT_ID_KEYBOARD, 8)
-    mouse_report = ReportCharacteristic(bus, 4, hid_svc, REPORT_ID_MOUSE, 4)
-    hid_control_point = HIDControlPointCharacteristic(bus, 5, hid_svc)
-    pnp = PNPCharacteristic(bus, 6, hid_svc)
-    hid_svc.add_characteristic(hid_info)
-    hid_svc.add_characteristic(report_map)
-    hid_svc.add_characteristic(protocol_mode)
-    hid_svc.add_characteristic(report)
-    hid_svc.add_characteristic(mouse_report)
-    hid_svc.add_characteristic(hid_control_point)
-    hid_svc.add_characteristic(pnp)
-    report.add_descriptor(report.report_ref)
-    mouse_report.add_descriptor(mouse_report.report_ref)
-    app.add_service(hid_svc)
-
-    dis_svc = Service(bus, 1, BLE_UUID_DIS, True)
-    manufacturer = ManufacturerNameCharacteristic(bus, 0, dis_svc)
-    model = ModelNumberCharacteristic(bus, 1, dis_svc)
-    dis_svc.add_characteristic(manufacturer)
-    dis_svc.add_characteristic(model)
-    app.add_service(dis_svc)
-
-    bat_svc = Service(bus, 3, BLE_UUID_BATTERY, True)
-    bat_level = BatteryLevelCharacteristic(bus, 0, bat_svc)
-    bat_svc.add_characteristic(bat_level)
-    app.add_service(bat_svc)
+    app, report, mouse_report, _led_report = build_gatt_application(
+        bus, on_notify_change=on_notify_change, debug=debug
+    )
 
     try:
         keyboard = InputSwitcher(
@@ -750,6 +869,7 @@ def run_adapter(
             debug=debug,
             start_tablet=start_tablet,
             mode=mode,
+            require_subscription=not allow_unsubscribed,
         )
         keyboard.open()
     except OSError as exc:
@@ -761,12 +881,42 @@ def run_adapter(
     gatt_manager = dbus.Interface(
         bus.get_object("org.bluez", "/org/bluez/hci0"), "org.bluez.GattManager1"
     )
+    adv_manager = dbus.Interface(
+        bus.get_object("org.bluez", "/org/bluez/hci0"), "org.bluez.LEAdvertisingManager1"
+    )
+    adv = Advertisement(bus, 0, "peripheral", alias)
+
+    def _on_adv_registered():
+        log(f"  Advertisement registered as {alias!r}.")
+        _log_existing_devices(bus)
+
+    def _on_adv_error(err):
+        log(f"  WARN: RegisterAdvertisement error: {err}")
+
+    def _on_gatt_registered():
+        log("  GattApplication registered.")
+        try:
+            adv_manager.RegisterAdvertisement(
+                adv.get_path(),
+                {},
+                reply_handler=_on_adv_registered,
+                error_handler=_on_adv_error,
+            )
+        except dbus.exceptions.DBusException as exc:
+            log(f"  WARN: RegisterAdvertisement failed: {exc}")
+
+    def _on_gatt_error(err):
+        nonlocal exit_code
+        log(f"  FATAL: RegisterApplication error: {err}")
+        exit_code = 1
+        mainloop.quit()
+
     try:
         gatt_manager.RegisterApplication(
             app.get_path(),
             {},
-            reply_handler=lambda: log("  GattApplication registered."),
-            error_handler=lambda e: log(f"  RegisterApplication error: {e}"),
+            reply_handler=_on_gatt_registered,
+            error_handler=_on_gatt_error,
         )
     except dbus.exceptions.DBusException as exc:
         log(f"FATAL: RegisterApplication failed: {exc}")
@@ -774,29 +924,15 @@ def run_adapter(
         lock.release()
         return 1
 
-    time.sleep(0.5)
-
-    adv = Advertisement(bus, 0, "peripheral", alias)
-    adv_manager = dbus.Interface(
-        bus.get_object("org.bluez", "/org/bluez/hci0"), "org.bluez.LEAdvertisingManager1"
-    )
     try:
-        adv_manager.RegisterAdvertisement(
-            adv.get_path(),
-            {},
-            reply_handler=lambda: log("  Advertisement registered."),
-            error_handler=lambda e: log(f"  Advertisement error: {e}"),
-        )
-    except dbus.exceptions.DBusException as exc:
-        log(f"WARN: RegisterAdvertisement failed: {exc}")
-
-    try:
-        agent = Agent(bus, AGENT_PATH)
+        agent = Agent(bus, AGENT_PATH)  # noqa: F841 - keep object exported
         agent_manager = dbus.Interface(
             bus.get_object("org.bluez", "/org/bluez"), "org.bluez.AgentManager1"
         )
         agent_manager.RegisterAgent(AGENT_PATH, "NoInputNoOutput")
         agent_manager.RequestDefaultAgent(AGENT_PATH)
+        agent_registered = True
+        log("  Pairing agent registered (Just Works).")
     except dbus.exceptions.DBusException as exc:
         log(f"WARN: pairing agent registration failed: {exc}")
 
@@ -814,18 +950,29 @@ def run_adapter(
         return True
 
     def properties_changed(interface, changed, invalidated, path):
-        if interface != "org.bluez.Device1" or "Connected" not in changed:
+        if interface != "org.bluez.Device1":
             return
-        connected = bool(changed["Connected"])
-        log(f"  Device {path} connected={connected}")
-        if connected:
-            log("  Tablet connected. Press Ctrl+Alt+K to send input to the tablet.")
-            _notify(
-                "Tablet connected",
-                "Press Ctrl+Alt+K to send the keyboard to the tablet.",
-            )
-        else:
-            keyboard.on_disconnect()
+        interesting = [k for k in ("Connected", "Paired", "Bonded", "ServicesResolved") if k in changed]
+        if not interesting:
+            return
+        summary = ", ".join(f"{k}={bool(changed[k])}" for k in interesting)
+        log(f"  Device {path}: {summary}")
+        if "Connected" in changed:
+            connected = bool(changed["Connected"])
+            if connected:
+                if report.notifying:
+                    log("  Tablet HID notifications are active. Press Ctrl+Alt+K to switch.")
+                else:
+                    log(
+                        "  Waiting for tablet to subscribe to BLE HID notifications "
+                        "(StartNotify)..."
+                    )
+                    _notify(
+                        "Bluetooth device connected",
+                        "Waiting for BLE HID subscription before enabling tablet mode.",
+                    )
+            else:
+                keyboard.on_disconnect()
 
     bus.add_signal_receiver(
         properties_changed,
@@ -834,20 +981,19 @@ def run_adapter(
         path_keyword="path",
     )
 
-    GLib.timeout_add(10, io_readable)
+    GLib.timeout_add(8, io_readable)
 
     section("Ready")
     log(f"  Advertising as {alias}")
     log("  1. Pair/connect this device from the tablet Bluetooth settings.")
-    log("  2. Keep typing here until you want the tablet.")
+    log("  2. Wait for 'BLE HID keyboard input notifications SUBSCRIBED'.")
     log("  3. Press Ctrl+Alt+K to switch the keyboard to the tablet.")
     log("  4. Press Ctrl+Alt+K again to bring it back to the laptop.")
-    log("  If the tablet was paired before this project changed the HID map,")
-    log("  forget the old device on the tablet and pair again.")
+    log("  If no subscription appears, forget the old bond on the tablet and pair again.")
     log("  Ctrl-C to stop.")
     _notify(
         "connect-tablet ready",
-        "Laptop mode is on. Press Ctrl+Alt+K after the tablet connects.",
+        "Laptop mode is on. Pair/connect the tablet, then press Ctrl+Alt+K.",
     )
 
     def _stop(*_args):
@@ -870,9 +1016,18 @@ def run_adapter(
                 gatt_manager.UnregisterApplication(app.get_path())
             except Exception:
                 pass
+        if agent_registered and agent_manager is not None:
+            try:
+                agent_manager.UnregisterAgent(AGENT_PATH)
+            except Exception:
+                pass
+        if prev_alias and prev_alias != alias:
+            try:
+                prop_set("Alias", dbus.String(prev_alias))
+            except Exception:
+                pass
         if keyboard is not None:
             keyboard.close()
         lock.release()
         log("Stopped. Input is back on the laptop.")
-    return 0
-
+    return exit_code

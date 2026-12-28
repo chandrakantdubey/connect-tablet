@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "connect-tablet"
-version = "1.0.0"
+version = "1.0.1"
 description = "Share a Linux laptop keyboard with a tablet over Bluetooth HID, and switch back with Ctrl+Alt+K."
 readme = "README.md"
 license = { text = "MIT" }
@@ -20,6 +20,11 @@ classifiers = [
   "Programming Language :: Python :: 3",
   "Topic :: System :: Hardware",
 ]
+
+[project.urls]
+Homepage = "https://github.com/chandrakantdubey/connect-tablet"
+Repository = "https://github.com/chandrakantdubey/connect-tablet"
+Issues = "https://github.com/chandrakantdubey/connect-tablet/issues"
 
 [project.scripts]
 connect-tablet = "connect_tablet.cli:entrypoint"

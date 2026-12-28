@@ -48,7 +48,12 @@ def build_parser(detected_kbd, detected_mouse, detected_touchpad):
         action="store_true",
         help="start with the selected devices grabbed for the tablet",
     )
-    parser.add_argument("--debug", action="store_true", help="log HID reports")
+    parser.add_argument(
+        "--allow-unsubscribed",
+        action="store_true",
+        help="allow entering tablet mode before the tablet subscribes to BLE HID notifications",
+    )
+    parser.add_argument("--debug", action="store_true", help="log HID reports and GATT reads/writes")
     parser.add_argument(
         "--list-devices",
         action="store_true",
@@ -100,11 +105,42 @@ def check_environment(keyboard_path):
         adapter = bus.get_object("org.bluez", "/org/bluez/hci0")
         props = dbus.Interface(adapter, "org.freedesktop.DBus.Properties")
         addr = str(props.Get("org.bluez.Adapter1", "Address"))
+        alias = str(props.Get("org.bluez.Adapter1", "Alias"))
         powered = bool(props.Get("org.bluez.Adapter1", "Powered"))
-        log(f"  OK    Bluetooth adapter {addr} powered={powered}")
+        log(f"  OK    Bluetooth adapter {addr} alias={alias!r} powered={powered}")
         if not powered:
             ok = False
             log("  FAIL  Bluetooth adapter is powered off")
+        try:
+            roles = [str(r) for r in props.Get("org.bluez.Adapter1", "Roles")]
+            if "peripheral" in roles:
+                log(f"  OK    LE peripheral role supported (roles={', '.join(roles)})")
+            else:
+                ok = False
+                log(f"  FAIL  LE peripheral role missing (roles={', '.join(roles)})")
+        except Exception:
+            pass
+        try:
+            adv_supported = int(props.Get("org.bluez.LEAdvertisingManager1", "SupportedInstances"))
+            adv_active = int(props.Get("org.bluez.LEAdvertisingManager1", "ActiveInstances"))
+            log(f"  OK    LE advertising instances: active={adv_active}, free={adv_supported}")
+        except Exception:
+            pass
+        try:
+            om = dbus.Interface(
+                bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager"
+            )
+            objects = om.GetManagedObjects()
+            for path, ifaces in sorted(objects.items()):
+                dev = ifaces.get("org.bluez.Device1")
+                if not dev or not bool(dev.get("Paired", False)):
+                    continue
+                name = str(dev.get("Alias") or dev.get("Name") or path)
+                connected = bool(dev.get("Connected", False))
+                bonded = bool(dev.get("Bonded", False))
+                log(f"  INFO  Paired device: {name} connected={connected} bonded={bonded}")
+        except Exception:
+            pass
     except Exception as exc:
         ok = False
         log(f"  FAIL  Cannot reach BlueZ adapter hci0: {exc}")
@@ -157,6 +193,7 @@ def main(argv=None):
         mode_help=MODE_HELP[mode],
         start_tablet=args.start_tablet,
         debug=args.debug,
+        allow_unsubscribed=args.allow_unsubscribed,
     )
 
 

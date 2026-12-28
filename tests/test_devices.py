@@ -34,6 +34,17 @@ class DeviceTests(unittest.TestCase):
         self.assertEqual(mouse, "/dev/input/event4")
         self.assertEqual(touchpad, "/dev/input/event5")
 
+    def test_autodetect_skips_avrcp_tablet_node(self):
+        sample = SAMPLE + [
+            {
+                "name": "moto pad 60 neo (AVRCP)",
+                "handlers": "kbd event13",
+                "event": "/dev/input/event13",
+            }
+        ]
+        keyboard, mouse, touchpad = autodetect_devices(sample)
+        self.assertEqual(keyboard, "/dev/input/event3")
+
     def test_live_proc_parse_finds_event_nodes(self):
         devices = parse_input_devices()
         self.assertTrue(any(dev.get("event") for dev in devices))

@@ -8,6 +8,7 @@ SKIP_NAME_TOKENS = (
     "headphone",
     "headset",
     "lid switch",
+    "avrcp",
 )
 
 

@@ -11,6 +11,7 @@ The switch happens after the hotkey keys are released, so modifiers do
 not stick on either side.
 """
 
+from collections import deque
 import errno
 import fcntl
 import os
@@ -59,10 +60,11 @@ LINUX_TO_HID = {
     23: 0x0C, 24: 0x12, 25: 0x13, 26: 0x2F, 27: 0x30, 28: 0x28,
     30: 0x04, 31: 0x16, 32: 0x07, 33: 0x09, 34: 0x0A, 35: 0x0B, 36: 0x0D,
     37: 0x0E, 38: 0x0F, 39: 0x33, 40: 0x34, 41: 0x35,
-    43: 0x64, 44: 0x1D, 45: 0x1B, 46: 0x06, 47: 0x19, 48: 0x05, 49: 0x11,
-    50: 0x10, 51: 0x36, 52: 0x37, 53: 0x38, 54: 0xE5,
+    43: 0x31, 44: 0x1D, 45: 0x1B, 46: 0x06, 47: 0x19, 48: 0x05, 49: 0x11,
+    50: 0x10, 51: 0x36, 52: 0x37, 53: 0x38,
     57: 0x2C, 58: 0x39, 59: 0x3A, 60: 0x3B, 61: 0x3C, 62: 0x3D, 63: 0x3E,
-    64: 0x3F, 65: 0x40, 66: 0x41, 67: 0x42, 68: 0x43, 87: 0x44, 88: 0x45,
+    64: 0x3F, 65: 0x40, 66: 0x41, 67: 0x42, 68: 0x43, 70: 0x47,
+    86: 0x64, 87: 0x44, 88: 0x45, 99: 0x46, 119: 0x48, 127: 0x65,
     110: 0x49, 102: 0x4A, 104: 0x4B, 111: 0x4C, 107: 0x4D, 109: 0x4E,
     106: 0x4F, 105: 0x50, 108: 0x51, 103: 0x52,
     69: 0x53, 98: 0x54, 55: 0x55, 74: 0x56, 78: 0x57, 96: 0x58,
@@ -159,7 +161,11 @@ class EvdevReader:
 
 
 class HIDKeyboardSender:
-    NOTIFY_MIN_INTERVAL_MS = 30
+    # Fast BLE connection intervals are typically 7.5-15ms. A FIFO queue with a
+    # 7ms spacing avoids overflowing BlueZ while never dropping quick taps or
+    # modifier transitions.
+    NOTIFY_MIN_INTERVAL_MS = 7
+    MAX_QUEUE_SIZE = 128
 
     def __init__(self, reader, report_char, log=print, debug=False):
         self.reader = reader
@@ -170,22 +176,31 @@ class HIDKeyboardSender:
         self.modifiers = 0x00
         self.held = set()
         self._last_send_ms = 0
-        self._pending_report = None
+        self._queue = deque()
         self._last_report = None
 
     def reset_state(self):
         self.pressed.clear()
         self.modifiers = 0x00
         self._last_report = None
-        self._pending_report = None
+        self._queue.clear()
 
     def release_all(self):
+        """Clear all keys/modifiers and emit an all-zero release report immediately."""
         self.reset_state()
-        self._send_report(force=True)
-        self.flush_pending()
+        self._send_report(force=True, immediate=True)
 
     def _now_ms(self):
         return time.monotonic_ns() // 1_000_000
+
+    def _emit_now(self, report):
+        self._last_send_ms = self._now_ms()
+        if self.debug:
+            self.log(f"  [HID kbd] {report.hex()}")
+        try:
+            self.report_char.set_hid_report(report)
+        except Exception as exc:
+            self.log(f"keyboard send failed: {exc}")
 
     def handle_key(self, code, value, forward):
         if value == 1:
@@ -194,6 +209,10 @@ class HIDKeyboardSender:
             self.held.discard(code)
 
         if not forward:
+            return
+
+        # In USB/BLE HID, the host generates key repeat from held keycodes.
+        if value == 2:
             return
 
         if code in MODIFIER_BITS:
@@ -210,40 +229,33 @@ class HIDKeyboardSender:
                 self.pressed.add(hid)
             elif value == 0:
                 self.pressed.discard(hid)
-        self._send_report(force=(value == 2))
+        self._send_report()
 
-    def _send_report(self, force=False):
+    def _send_report(self, force=False, immediate=False):
         if self.report_char is None:
             return
         report = keyboard_report(self.modifiers, self.pressed)
         if not force and report == self._last_report:
             return
         self._last_report = report
-        if self.debug:
-            self.log(f"  [HID kbd] {report.hex()}")
+        if immediate:
+            self._queue.clear()
+            self._emit_now(report)
+            return
         now = self._now_ms()
-        if now - self._last_send_ms >= self.NOTIFY_MIN_INTERVAL_MS:
-            self._last_send_ms = now
-            self._pending_report = None
-            try:
-                self.report_char.set_hid_report(report)
-            except Exception as exc:
-                self.log(f"keyboard send failed: {exc}")
+        if not self._queue and now - self._last_send_ms >= self.NOTIFY_MIN_INTERVAL_MS:
+            self._emit_now(report)
         else:
-            self._pending_report = report
+            if len(self._queue) >= self.MAX_QUEUE_SIZE:
+                self._queue.popleft()
+            self._queue.append(report)
 
     def flush_pending(self):
-        if self._pending_report is None or self.report_char is None:
+        if not self._queue or self.report_char is None:
             return
         now = self._now_ms()
         if now - self._last_send_ms >= self.NOTIFY_MIN_INTERVAL_MS:
-            report = self._pending_report
-            self._pending_report = None
-            self._last_send_ms = now
-            try:
-                self.report_char.set_hid_report(report)
-            except Exception as exc:
-                self.log(f"keyboard flush failed: {exc}")
+            self._emit_now(self._queue.popleft())
 
 
 class HIDPointerSender:
@@ -285,8 +297,7 @@ class HIDPointerSender:
 
     def release_all(self):
         self.reset_state()
-        self._emit(force=True)
-        self.flush_pending()
+        self._emit(force=True, immediate=True)
 
     def _now_ms(self):
         return time.monotonic_ns() // 1_000_000
@@ -373,7 +384,7 @@ class HIDPointerSender:
             self._tp_last_x = self._tp_last_y = None
         self._emit()
 
-    def _emit(self, force=False):
+    def _emit(self, force=False, immediate=False):
         if self.report_char is None:
             return
         dx = clamp_i8(self._accum_x)
@@ -390,14 +401,14 @@ class HIDPointerSender:
         if self.debug:
             self.log(f"  [HID mouse] {report.hex()}")
         now = self._now_ms()
-        if now - self._last_send_ms >= self.NOTIFY_MIN_INTERVAL_MS:
+        if immediate or now - self._last_send_ms >= self.NOTIFY_MIN_INTERVAL_MS:
             self._last_send_ms = now
             self._pending = None
             try:
                 self.report_char.set_hid_report(report)
             except Exception as exc:
                 self.log(f"mouse send failed: {exc}")
-            if self._accum_x or self._accum_y or self._accum_wheel:
+            if not immediate and (self._accum_x or self._accum_y or self._accum_wheel):
                 self._pending = True
         else:
             self._pending = True
@@ -416,13 +427,17 @@ class InputSwitcher:
 
     def __init__(self, keyboard_path, mouse_path, touchpad_path,
                  keyboard_char, mouse_char, log=print, debug=False,
-                 start_tablet=False, mode="keyboard"):
+                 start_tablet=False, mode="keyboard", require_subscription=True):
         self.log = log
         self.debug = debug
         self.mode = mode
         self.tablet_mode = False
+        self.require_subscription = bool(require_subscription)
         self._pending_tablet = None
         self._hotkey_latched = False
+        self._hotkey_release_keys = set()
+        self.keyboard_char = keyboard_char
+        self.mouse_char = mouse_char
         self.keyboard_reader = EvdevReader(keyboard_path, log=log)
         self.mouse_reader = EvdevReader(mouse_path, log=log) if mouse_path else None
         self.touchpad_reader = EvdevReader(touchpad_path, log=log) if touchpad_path else None
@@ -431,6 +446,9 @@ class InputSwitcher:
             self.mouse_reader, self.touchpad_reader, mouse_char, log=log, debug=debug
         )
         self._start_tablet = start_tablet
+
+    def _is_keyboard_subscribed(self):
+        return bool(getattr(self.keyboard_char, "notifying", True))
 
     def _pointer_label(self):
         parts = []
@@ -508,6 +526,25 @@ class InputSwitcher:
             self._hotkey_latched = False
             return
         if enabled:
+            if self.require_subscription and not self._is_keyboard_subscribed():
+                self.log(
+                    "Tablet HID is not subscribed yet — staying in laptop mode "
+                    "so you don't lose keyboard input."
+                )
+                self.log(
+                    "  Wait for 'BLE HID keyboard input notifications SUBSCRIBED'. "
+                    "If the tablet only connects over BR/EDR audio/AVRCP, forget "
+                    "it on the tablet and pair again."
+                )
+                if notify:
+                    self._notify(
+                        "Tablet HID not ready",
+                        "Stay in laptop mode until the tablet subscribes over BLE HID.",
+                    )
+                self._pending_tablet = None
+                self._hotkey_latched = False
+                self._hotkey_release_keys.clear()
+                return
             try:
                 self.keyboard.release_all()
                 self.pointer.release_all()
@@ -525,6 +562,7 @@ class InputSwitcher:
                 )
                 self._pending_tablet = None
                 self._hotkey_latched = False
+                self._hotkey_release_keys.clear()
                 return
             self.tablet_mode = True
             if notify:
@@ -549,6 +587,7 @@ class InputSwitcher:
                 )
         self._pending_tablet = None
         self._hotkey_latched = False
+        self._hotkey_release_keys.clear()
 
     def _ctrl_held(self):
         return bool(self.keyboard.held & CTRL_KEYS)
@@ -561,12 +600,16 @@ class InputSwitcher:
             return False
         if code == KEY_SCROLLLOCK:
             self._hotkey_latched = True
+            self._hotkey_release_keys = {KEY_SCROLLLOCK}
             self._pending_tablet = not self.tablet_mode
             if self.tablet_mode:
                 self.keyboard.release_all()
             return True
         if code == KEY_K and self._ctrl_held() and self._alt_held():
             self._hotkey_latched = True
+            self._hotkey_release_keys = (
+                (self.keyboard.held & (CTRL_KEYS | ALT_KEYS)) | {KEY_K}
+            )
             self._pending_tablet = not self.tablet_mode
             if self.tablet_mode:
                 self.keyboard.release_all()
@@ -576,7 +619,7 @@ class InputSwitcher:
     def _maybe_commit_hotkey(self):
         if self._pending_tablet is None:
             return
-        if self.keyboard.held:
+        if self.keyboard.held & self._hotkey_release_keys:
             return
         self.set_tablet_mode(self._pending_tablet)
 
